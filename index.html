@@ -3154,6 +3154,7 @@ function drawGradingFrame(tab) {
   // Perf: never render bigger than ~1080p on the long side (4K frames made phones hang).
   const longSide = Math.max(tw, th);
   if (longSide > 1920) { const k = 1920 / longSide; tw = Math.round(tw * k); th = Math.round(th * k); }
+  { const rs = tab._rscale || 1; if (rs < 1) { tw = Math.max(2, Math.round(tw * rs)); th = Math.max(2, Math.round(th * rs)); } }
   if (tab.canvas.width !== tw || tab.canvas.height !== th) {
     tab.canvas.width = tw; tab.canvas.height = th;
     gl.viewport(0, 0, tw, th);
@@ -3357,12 +3358,30 @@ function retryVideoWithCors(tab) {
   tab.el.load();
 }
 function startGradingLoop(tab) {
+  tab._rscale = 1; tab._rafBad = 0;
   if (gradingRAF) cancelAnimationFrame(gradingRAF);
   function frame() {
     if (tab.id !== activeTabId || !tab._gradingOn) { gradingRAF = null; return; }
     // Perf: only re-upload + re-shade when something actually changed (new video frame,
     // seek, or a slider moved). Paused video with no edits = zero GPU work.
     const v = tab.el;
+    // Auto "smooth mode": if the screen can't keep up while this video plays with effects on, render at lower resolution.
+    if (!v.paused && !v.seeking) {
+      const nowT = performance.now();
+      if (tab._rafLast) {
+        const dt = nowT - tab._rafLast;
+        if (dt < 250) { tab._rafAcc = (tab._rafAcc || 0) + dt; tab._rafN = (tab._rafN || 0) + 1; }
+        if (tab._rafN >= 45) {
+          const avg = tab._rafAcc / tab._rafN; tab._rafAcc = 0; tab._rafN = 0;
+          tab._rafBad = avg > 28 ? (tab._rafBad || 0) + 1 : 0;
+          if (tab._rafBad >= 2 && (tab._rscale || 1) > 0.5) {
+            tab._rscale = (tab._rscale || 1) > 0.8 ? 0.75 : 0.5; tab._rafBad = 0; tab._lastSig = null;
+            try { toast('Video atak raha tha: effects ki quality thodi kam ki (' + Math.round(tab._rscale * 100) + '%)'); } catch (e) {}
+          }
+        }
+      }
+      tab._rafLast = nowT;
+    } else { tab._rafLast = 0; tab._rafAcc = 0; tab._rafN = 0; }
     let sig = 0; for (const k in settings) { const x = settings[k]; sig = (sig * 31 + (typeof x === 'number' ? x : (x ? 1 : 0))) | 0; }
     if (tab._gradingReady && tab._lastGl === tab.gl && tab._lastSig === sig && tab._lastT === v.currentTime && tab._lastW === v.videoWidth) {
       gradingRAF = requestAnimationFrame(frame);
@@ -3488,8 +3507,34 @@ function formatTime(sec) {
 
 function bindVideoElementEvents(tab) {
   const el = tab.el;
-  el.addEventListener('play', () => { if (tab.id === activeTabId) setPlayPauseIcon(true); });
-  el.addEventListener('pause', () => { if (tab.id === activeTabId) setPlayPauseIcon(false); });
+  el.addEventListener('play', () => {
+    if (tab.id === activeTabId) setPlayPauseIcon(true);
+    // Web Audio path (volume boost): bring sound back after a pause-time hard mute
+    try {
+      if (tab.gainNode && tab.audioCtx) {
+        clearTimeout(tab._pauseMuteT);
+        if (tab.audioCtx.state === 'suspended') tab.audioCtx.resume().catch(() => {});
+        const now = tab.audioCtx.currentTime;
+        tab.gainNode.gain.cancelScheduledValues(now);
+        tab.gainNode.gain.setValueAtTime(0, now);
+        tab.gainNode.gain.linearRampToValueAtTime(settings.volBoost / 100, now + 0.04);
+      }
+    } catch (e) {}
+  });
+  el.addEventListener('pause', () => {
+    if (tab.id === activeTabId) setPlayPauseIcon(false);
+    // Web Audio keeps its own output buffer, so sound used to trail on for a second or two after pause.
+    // Cut the gain instantly, then freeze the audio context a moment later.
+    try {
+      if (tab.gainNode && tab.audioCtx) {
+        const now = tab.audioCtx.currentTime;
+        tab.gainNode.gain.cancelScheduledValues(now);
+        tab.gainNode.gain.setValueAtTime(0, now);
+        clearTimeout(tab._pauseMuteT);
+        tab._pauseMuteT = setTimeout(() => { if (el.paused && tab.audioCtx && tab.audioCtx.state === 'running') tab.audioCtx.suspend().catch(() => {}); }, 120);
+      }
+    } catch (e) {}
+  });
   el.addEventListener('loadedmetadata', () => { if (tab.id === activeTabId) { refreshTransportUI(tab); updateQualityLabel(tab); } });
   el.addEventListener('resize', () => { if (tab.id === activeTabId) updateQualityLabel(tab); });
   el.addEventListener('timeupdate', () => {
